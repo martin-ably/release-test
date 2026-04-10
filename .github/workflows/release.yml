@@ -1,0 +1,130 @@
+name: Release
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      provider_tag: ${{ steps.detect.outputs.provider_tag }}
+      control_tag: ${{ steps.detect.outputs.control_tag }}
+      provider_prev: ${{ steps.detect.outputs.provider_prev }}
+      control_prev: ${{ steps.detect.outputs.control_prev }}
+      provider_needs_release: ${{ steps.detect.outputs.provider_needs_release }}
+      control_needs_release: ${{ steps.detect.outputs.control_needs_release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect unreleased tags
+        id: detect
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Find latest semver tag for each component.
+          # --sort=-v:refname sorts by semver descending.
+          provider_tag=$(git tag -l 'v[0-9]*' --sort=-v:refname | head -1)
+          control_tag=$(git tag -l 'control/v[0-9]*' --sort=-v:refname | head -1)
+
+          provider_needs_release=false
+          control_needs_release=false
+
+          if [ -n "$provider_tag" ] && ! gh release view "$provider_tag" &>/dev/null; then
+            provider_needs_release=true
+          fi
+
+          if [ -n "$control_tag" ] && ! gh release view "$control_tag" &>/dev/null; then
+            control_needs_release=true
+          fi
+
+          if [ "$provider_needs_release" = false ] && [ "$control_needs_release" = false ]; then
+            echo "::error::All tags already have releases — nothing to do"
+            exit 1
+          fi
+
+          # Find previous tags for changelog scoping.
+          provider_prev=$(git tag -l 'v[0-9]*' --sort=-v:refname | sed -n '2p')
+          control_prev=$(git tag -l 'control/v[0-9]*' --sort=-v:refname | sed -n '2p')
+
+          echo "provider_tag=$provider_tag" >> "$GITHUB_OUTPUT"
+          echo "control_tag=$control_tag" >> "$GITHUB_OUTPUT"
+          echo "provider_prev=$provider_prev" >> "$GITHUB_OUTPUT"
+          echo "control_prev=$control_prev" >> "$GITHUB_OUTPUT"
+          echo "provider_needs_release=$provider_needs_release" >> "$GITHUB_OUTPUT"
+          echo "control_needs_release=$control_needs_release" >> "$GITHUB_OUTPUT"
+
+          echo "### Detection Results" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Component | Tag | Previous | Needs Release |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-----------|-----|----------|---------------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Provider | \`$provider_tag\` | \`$provider_prev\` | $provider_needs_release |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Control | \`$control_tag\` | \`$control_prev\` | $control_needs_release |" >> "$GITHUB_STEP_SUMMARY"
+
+  release-provider:
+    needs: detect
+    if: needs.detect.outputs.provider_needs_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.detect.outputs.provider_tag }}
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Import GPG key
+        uses: crazy-max/ghaction-import-gpg@v5
+        id: import_gpg
+        with:
+          gpg_private_key: ${{ secrets.TERRAFORM_REGISTRY_PRIVATE_KEY }}
+          passphrase: ${{ secrets.TERRAFORM_REGISTRY_PRIVATE_KEY_PASSWORD }}
+
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          version: latest
+          args: release --clean
+        env:
+          # Pin GoReleaser to the correct provider tag so it isn't
+          # confused by control/v* tags in the repo.
+          GORELEASER_CURRENT_TAG: ${{ needs.detect.outputs.provider_tag }}
+          GORELEASER_PREVIOUS_TAG: ${{ needs.detect.outputs.provider_prev }}
+          GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  release-control:
+    needs: detect
+    if: needs.detect.outputs.control_needs_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.detect.outputs.control_tag }}
+          fetch-depth: 0
+
+      - name: Create control release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${{ needs.detect.outputs.control_tag }}"
+          prev="${{ needs.detect.outputs.control_prev }}"
+
+          # Generate changelog scoped to control/ paths only, so
+          # provider-only PRs don't leak into the control release notes.
+          if [ -n "$prev" ]; then
+            notes=$(git log --pretty=format:"* %s (%h)" "$prev".."$tag" -- control/)
+          else
+            notes=$(git log --pretty=format:"* %s (%h)" "$tag" -- control/)
+          fi
+
+          if [ -z "$notes" ]; then
+            notes="Maintenance release (no control-specific changes)."
+          fi
+
+          gh release create "$tag" --title "$tag" --notes "$notes"
