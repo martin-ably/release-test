@@ -78,13 +78,6 @@ jobs:
         with:
           go-version-file: 'go.mod'
 
-      - name: Import GPG key
-        uses: crazy-max/ghaction-import-gpg@v5
-        id: import_gpg
-        with:
-          gpg_private_key: ${{ secrets.TERRAFORM_REGISTRY_PRIVATE_KEY }}
-          passphrase: ${{ secrets.TERRAFORM_REGISTRY_PRIVATE_KEY_PASSWORD }}
-
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6
         with:
@@ -95,7 +88,6 @@ jobs:
           # confused by control/v* tags in the repo.
           GORELEASER_CURRENT_TAG: ${{ needs.detect.outputs.provider_tag }}
           GORELEASER_PREVIOUS_TAG: ${{ needs.detect.outputs.provider_prev }}
-          GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   release-control:
